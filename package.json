@@ -1,0 +1,48 @@
+{
+  "name": "realtime-tool-guard",
+  "version": "1.0.0",
+  "description": "Production guardrails for realtime voice and MCP tool-calling agents: TLA+ verified minute budgets, Postgres advisory-lock caps, atomic Idempotency-Key mutations, approval-bound previews, stale-checked undo, and an offline deterministic eval harness.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "eval": "tsx src/eval/runner.ts",
+    "verify:tla": "bash scripts/verify-voice-budget.sh"
+  },
+  "keywords": [
+    "realtime",
+    "voice-agent",
+    "mcp",
+    "idempotency",
+    "tla-plus",
+    "postgres",
+    "guardrails",
+    "evals"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.1",
+    "pg": "^8.16.0",
+    "zod": "^3.25.32"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/pg": "^8.11.14",
+    "tsx": "^4.19.4",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.3"
+  }
+}
