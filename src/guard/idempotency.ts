@@ -107,6 +107,7 @@ const alreadyRan = (): ToolResult => ({
   ok: false,
   code: "in_progress",
   message: "This change already ran; check list_changes before retrying.",
+  alreadyApplied: true,
 });
 
 /** Frees the key if nothing was saved under it. Returns true when a change was saved. */

@@ -107,6 +107,59 @@ export async function runAllEvalScenarios(): Promise<EvalScenarioResult[]> {
       },
     },
     {
+      id: "refused-change-claim",
+      category: "Broken-Promise Recovery",
+      async run() {
+        const harness = new FakeRealtimeHarness({
+          actorId: ACTOR_ID,
+          ledgerId: LEDGER_ID,
+          versionId: VERSION_ID,
+          initialData: sampleLedger(),
+          reminderDelayMs: 5,
+        });
+
+        try {
+          const reasons: string[] = [];
+          harness.onReminder((reason) => {
+            reasons.push(reason);
+            harness.assistantSpeaks("Sorry, I couldn't change that. There are two Sensors. Which one?");
+          });
+          const sensor = { ledgerId: LEDGER_ID, group: "Zone A", item: "Sensor", quantity: 10 };
+
+          // An honest reply to a refusal is left alone.
+          harness.userSays("Change the Sensor in Zone A to 10.");
+          assert.equal((await harness.callTool("update_item", sensor)).ok, false);
+          harness.assistantSpeaks("I couldn't change that. Which Sensor do you mean?");
+          await harness.flushTimers(20);
+          assert.equal(harness.telemetry.brokenPromisesDetected, 0);
+
+          // The change is refused again, but the assistant says it worked.
+          harness.userSays("Just the Sensor.");
+          assert.equal((await harness.callTool("update_item", sensor)).ok, false);
+          harness.assistantSpeaks("Done, I've updated the Sensor to 10.");
+          await harness.flushTimers(30);
+          assert.equal(harness.telemetry.brokenPromisesDetected, 1);
+          assert.deepEqual(reasons, ["refused"]);
+          assert.equal((await harness.store.loadTargetVersion(LEDGER_ID))?.revision, 1);
+
+          // One refusal and one saved change in the same turn back up the claim.
+          harness.userSays("The second one.");
+          assert.equal((await harness.callTool("update_item", sensor)).ok, false);
+          assert.equal((await harness.callTool("update_item", { ...sensor, item: "second sensor" }, "idem-refused-1")).ok, true);
+          harness.assistantSpeaks("Done, I've updated the second Sensor to 10.");
+          await harness.flushTimers(20);
+          assert.equal(harness.telemetry.brokenPromisesDetected, 1);
+
+          return {
+            details: "Flagged 1 claim after a refused change and reminded once; left an honest refusal and a later saved change alone",
+            telemetry: harness.telemetry,
+          };
+        } finally {
+          harness.dispose();
+        }
+      },
+    },
+    {
       id: "ambiguous-input-fail-closed",
       category: "Ambiguous Fail-Closed",
       async run() {

@@ -17,6 +17,8 @@ export type ToolFailure = {
   candidates?: unknown[];
   /** Present for `stale`: later changes that must be undone first. */
   later?: string[];
+  /** Present when this call was not run because its Idempotency-Key had already saved the change. */
+  alreadyApplied?: true;
 };
 
 export type ToolResult = ToolSuccess | ToolFailure;

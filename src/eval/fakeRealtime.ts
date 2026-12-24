@@ -4,7 +4,7 @@ import { createToolExecutor } from "../guard/tools.js";
 import type { ToolResult } from "../guard/types.js";
 import { InMemoryLedgerStore } from "../ledger/store.js";
 import type { AgentContext, LedgerData } from "../ledger/types.js";
-import { createPromiseWatch, type RealtimeHistoryItem } from "../voice/promiseWatch.js";
+import { createPromiseWatch, type BrokenReason, type RealtimeHistoryItem } from "../voice/promiseWatch.js";
 
 export type SessionTelemetry = {
   inputTokens: number;
@@ -53,7 +53,7 @@ export class FakeRealtimeHarness {
   private history: RealtimeHistoryItem[] = [];
   private turnCounter = 0;
   private responseCounter = 0;
-  private reminderHandler: (() => Promise<void> | void) | null = null;
+  private reminderHandler: ((reason: BrokenReason) => Promise<void> | void) | null = null;
   private promiseWatch: ReturnType<typeof createPromiseWatch>;
   private readonly actorId: string;
   private seenKeys = new Map<string, string>();
@@ -86,17 +86,19 @@ export class FakeRealtimeHarness {
         this.brokenItemIds.push(itemId);
         this.telemetry.brokenPromisesDetected += 1;
       },
-      remind: () => {
+      remind: (reason) => {
         this.telemetry.brokenPromiseRecoveries += 1;
         this.telemetry.inputTokens += estimateTokens(
-          "System reminder: you told the user you changed the ledger without calling a tool. Call the tool now.",
+          reason === "refused"
+            ? "System reminder: you told the user you changed the ledger, but the change was refused. Tell them it did not go through."
+            : "System reminder: you told the user you changed the ledger without calling a tool. Call the tool now.",
         );
-        void this.reminderHandler?.();
+        void this.reminderHandler?.(reason);
       },
     });
   }
 
-  onReminder(handler: () => Promise<void> | void): void {
+  onReminder(handler: (reason: BrokenReason) => Promise<void> | void): void {
     this.reminderHandler = handler;
   }
 
@@ -154,16 +156,22 @@ export class FakeRealtimeHarness {
     const keySig = idempotencyKey ? `${name}:${JSON.stringify(input)}` : null;
     const priorSig = idempotencyKey ? this.seenKeys.get(idempotencyKey) : undefined;
 
-    const result = await this.executor.runTool(this.ctx(idempotencyKey), tool, input);
-    this.telemetry.inputTokens += estimateTokens(JSON.stringify(result));
-
+    const callId = `call_${this.responseCounter}`;
     this.promiseWatch.event({
       type: "response.done",
       response: {
         id: `resp_${this.responseCounter}`,
         status: "completed",
-        output: [{ id: `fc_${this.responseCounter}`, type: "function_call", name }],
+        output: [{ id: `fc_${this.responseCounter}`, type: "function_call", name, call_id: callId }],
       },
+    });
+
+    const result = await this.executor.runTool(this.ctx(idempotencyKey), tool, input);
+    const output = JSON.stringify(result);
+    this.telemetry.inputTokens += estimateTokens(output);
+    this.promiseWatch.event({
+      type: "conversation.item.done",
+      item: { type: "function_call_output", call_id: callId, output },
     });
 
     if (result.ok) {
