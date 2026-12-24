@@ -147,6 +147,32 @@ describe("a claimed change that was refused", () => {
     }
   });
 
+  it("still reminds when a late result belongs to an earlier request", () => {
+    for (const late of [SAVED, REFUSED]) {
+      const untried = session();
+      untried.user("Set the relay to 10");
+      untried.call("c1");
+      const transcribed = untried.user(null);
+      untried.says("a1", "Done, updated!");
+      untried.result("c1", late);
+      transcribed("Now the sensor");
+      vi.advanceTimersByTime(500);
+      expect(untried.reminders).toEqual(["no_call"]);
+
+      const refused = session();
+      refused.user("Set the relay to 10");
+      refused.call("c1");
+      const heard = refused.user(null);
+      refused.call("c2");
+      refused.result("c2", REFUSED);
+      refused.says("a1", "Done, updated!");
+      refused.result("c1", late);
+      heard("Now the sensor");
+      vi.advanceTimersByTime(500);
+      expect(refused.reminders).toEqual(["refused"]);
+    }
+  });
+
   it("waits for the result before judging", () => {
     const refused = session();
     refused.user("Set the relay to 10");

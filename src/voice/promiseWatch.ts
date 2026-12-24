@@ -170,7 +170,7 @@ export function createPromiseWatch({
   let clock = 0;
   const turns = new Map<string, { at: number; words: Words }>();
   const calls: ChangeCall[] = [];
-  const outcomes = new Map<string, Outcome>();
+  const results = new Map<string, { outcome: Outcome; at: number }>();
   let remindedAt = 0;
   let lastPlayed: string | undefined;
   let talkHeld = false;
@@ -193,18 +193,21 @@ export function createPromiseWatch({
     else if (reply) reply.silenced = true;
   };
 
+  const callsBetween = (from: number, to: number) => calls.filter((call) => call.at > from && call.at < to);
+  const resultOf = (call: ChangeCall) => (call.callId === undefined ? undefined : results.get(call.callId));
+
   /** Why the reply is untrue, `backed` if it is not, or `waiting` if that is not known yet. */
   const judge = ({ at, finished }: Watched, said: number): BrokenReason | "backed" | "waiting" => {
-    const tried = calls.filter((call) => call.at > said && call.at < at);
+    const tried = callsBetween(said, at);
     if (tried.length === 0) return "no_call";
 
-    const outcome = (call: ChangeCall) => (call.callId === undefined ? "unknown" : outcomes.get(call.callId));
+    const outcome = (call: ChangeCall) => (call.callId === undefined ? "unknown" : resultOf(call)?.outcome);
     // Words still being transcribed may turn out to be a newer request than these calls.
-    const settled = (since: ChangeCall[]) => !wordsPending(Math.max(...since.map((call) => call.at)), at);
+    const settled = (since: number) => !wordsPending(since, at);
     const trusted = tried.filter((call) => outcome(call) === "saved" || outcome(call) === "unknown");
-    if (trusted.length > 0) return settled(trusted) ? "backed" : "waiting";
+    if (trusted.length > 0) return settled(Math.max(...trusted.map((call) => call.at))) ? "backed" : "waiting";
     if (tried.some((call) => outcome(call) === undefined)) return "waiting";
-    if (!settled(tried)) return "waiting";
+    if (!settled(Math.min(...tried.map((call) => call.at)))) return "waiting";
     return finished ? "refused" : "backed";
   };
 
@@ -217,6 +220,12 @@ export function createPromiseWatch({
       if (verdict === "backed") {
         reply = null;
         return;
+      }
+      const { at } = reply;
+      // The model said this before it knew of the refusal. It hears that next, so its next
+      // reply is the one to remind about.
+      if (verdict === "refused" && callsBetween(said, at).some((call) => (resultOf(call)?.at ?? 0) > at)) {
+        reply.silenced = true;
       }
       reply.broken = verdict;
       onBroken(reply.itemId);
@@ -243,11 +252,10 @@ export function createPromiseWatch({
   };
 
   const resultArrived = (callId: string, output: string) => {
-    const known = outcomes.has(callId);
-    outcomes.set(callId, outcomeOf(output));
-    // The reply was spoken before the model knew this result. It hears the result next, so
-    // its next reply is the one to remind about.
-    if (!known && reply && !reply.broken && calls.some((call) => call.callId === callId)) reply.silenced = true;
+    // The same result is echoed more than once, and only the first says when it was known.
+    if (results.has(callId)) return;
+    clock += 1;
+    results.set(callId, { outcome: outcomeOf(output), at: clock });
     settle();
   };
 
