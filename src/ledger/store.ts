@@ -14,40 +14,57 @@ export type MutateVersionResult =
   | { ok: true; revision: number }
   | { ok: false; code: "not_found" | "published" | "conflict" | "validation"; message: string };
 
-export type ChangeInsert = {
+/** One agent change: what to do to the version, and the history entry that goes with it. */
+export type ChangeCommit = {
   ledgerId: string;
-  versionId: string | null;
-  kind: LedgerChangeKind;
+  versionId: string;
+  expectedRevision: number;
   summary: string;
   command: Record<string, unknown>;
-  revisionBefore?: number | null;
-  revisionAfter?: number | null;
-  beforeData?: LedgerData | null;
-};
+} & (
+  | {
+      operation: "save";
+      data: LedgerData;
+      beforeData: LedgerData;
+      /** The change this one reverses, marked undone in the same commit. */
+      undoesChangeId?: string;
+    }
+  | { operation: "publish" }
+);
+
+export type CommitResult =
+  | { ok: true; revision: number; changeId: string }
+  | {
+      ok: false;
+      code: "not_found" | "published" | "conflict" | "validation" | "already_applied" | "already_undone";
+      message: string;
+    };
 
 export interface LedgerStore {
   isTrustedActor(actorId: string): Promise<boolean>;
   loadTargetVersion(ledgerId: string, versionId?: string): Promise<LedgerVersion | null>;
-  saveVersion(ledgerId: string, versionId: string, expectedRevision: number, data: LedgerData): Promise<MutateVersionResult>;
-  publishVersion(ledgerId: string, versionId: string, expectedRevision: number): Promise<MutateVersionResult>;
-  insertChange(ctx: AgentContext, change: ChangeInsert): Promise<LedgerChangeRow>;
+  /**
+   * Applies the change and records its history entry together: both happen or neither does.
+   * Refuses with `already_applied` if `ctx.idempotencyKey` already changed a ledger for this actor.
+   */
+  commitChange(ctx: AgentContext, change: ChangeCommit): Promise<CommitResult>;
+  /** Whether a change made with this Idempotency-Key was saved. */
+  hasAppliedKey(actorId: string, idempotencyKey: string): Promise<boolean>;
   loadChange(changeId: string): Promise<LedgerChangeRow | null>;
   listChanges(ledgerId: string, limit?: number): Promise<LedgerChangeRow[]>;
   listLaterChanges(ledgerId: string, versionId: string, afterCreatedAt: string): Promise<LedgerChangeRow[]>;
   findFollowingChangeBeforeData(versionId: string, revisionAfter: number): Promise<LedgerData | null>;
-  claimUndo(changeId: string): Promise<boolean>;
-  releaseUndo(changeId: string): Promise<void>;
-  linkUndo(originalId: string, undoId: string): Promise<void>;
 }
 
 /**
  * Zero-dependency in-memory LedgerStore with the exact same optimistic-concurrency
- * and atomic-undo-claim semantics as the Postgres RPCs. Used by unit tests and
+ * and all-or-nothing commit semantics as the Postgres RPCs. Used by unit tests and
  * the offline deterministic eval harness.
  */
 export class InMemoryLedgerStore implements LedgerStore {
   private versions = new Map<string, LedgerVersion>();
   private changes: LedgerChangeRow[] = [];
+  private appliedKeys = new Set<string>();
   private trustedActors = new Set<string>();
   private clockTick = 0;
 
@@ -85,58 +102,97 @@ export class InMemoryLedgerStore implements LedgerStore {
     return latest ? { ...latest, data: cloneLedgerData(latest.data) } : null;
   }
 
+  /** Saves without a history entry, for edits made outside the agent tools. */
   async saveVersion(
     ledgerId: string,
     versionId: string,
     expectedRevision: number,
     data: LedgerData,
   ): Promise<MutateVersionResult> {
+    return this.mutateVersion(ledgerId, versionId, expectedRevision, data);
+  }
+
+  /** Publishes without a history entry, for publishing outside the agent tools. */
+  async publishVersion(ledgerId: string, versionId: string, expectedRevision: number): Promise<MutateVersionResult> {
+    return this.mutateVersion(ledgerId, versionId, expectedRevision, "publish");
+  }
+
+  private mutateVersion(
+    ledgerId: string,
+    versionId: string,
+    expectedRevision: number,
+    change: LedgerData | "publish",
+  ): MutateVersionResult {
     const row = this.versions.get(versionId);
     if (!row || row.ledgerId !== ledgerId) return { ok: false, code: "not_found", message: "Ledger version not found" };
     if (row.isPublished) return { ok: false, code: "published", message: "Version is published and locked" };
     if (row.revision !== expectedRevision) {
       return { ok: false, code: "conflict", message: "Version revision changed concurrently" };
     }
-    row.data = cloneLedgerData(data);
+    if (change === "publish") row.isPublished = true;
+    else row.data = cloneLedgerData(change);
     row.revision += 1;
     return { ok: true, revision: row.revision };
   }
 
-  async publishVersion(ledgerId: string, versionId: string, expectedRevision: number): Promise<MutateVersionResult> {
-    const row = this.versions.get(versionId);
-    if (!row || row.ledgerId !== ledgerId) return { ok: false, code: "not_found", message: "Ledger version not found" };
-    if (row.isPublished) return { ok: false, code: "published", message: "Version is already published" };
-    if (row.revision !== expectedRevision) {
-      return { ok: false, code: "conflict", message: "Version revision changed concurrently" };
+  async commitChange(ctx: AgentContext, change: ChangeCommit): Promise<CommitResult> {
+    const appliedKey = ctx.idempotencyKey ? this.compositeKey(ctx.actorId, ctx.idempotencyKey) : null;
+    if (appliedKey && this.appliedKeys.has(appliedKey)) {
+      return { ok: false, code: "already_applied", message: "This Idempotency-Key already changed the ledger" };
     }
-    row.isPublished = true;
-    row.revision += 1;
-    return { ok: true, revision: row.revision };
-  }
 
-  async insertChange(ctx: AgentContext, change: ChangeInsert): Promise<LedgerChangeRow> {
-    const existingForLedger = this.changes.filter((c) => c.ledgerId === change.ledgerId);
+    const isSave = change.operation === "save";
+    const undoesChangeId = isSave ? change.undoesChangeId : undefined;
+    const original = undoesChangeId ? this.changes.find((c) => c.id === undoesChangeId) : undefined;
+    if (undoesChangeId && (!original || original.undoneAt !== null || original.undoneByChangeId !== null)) {
+      return { ok: false, code: "already_undone", message: "Change was already undone" };
+    }
+
+    // Everything that can throw is copied before the first write.
+    const command = structuredClone(change.command);
+    const beforeData = isSave ? cloneLedgerData(change.beforeData) : null;
+
+    const saved = this.mutateVersion(
+      change.ledgerId,
+      change.versionId,
+      change.expectedRevision,
+      isSave ? change.data : "publish",
+    );
+    if (!saved.ok) return saved;
+
     this.clockTick += 1;
-    const createdAt = new Date(Date.UTC(2026, 0, 1, 0, 0, this.clockTick)).toISOString();
     const row: LedgerChangeRow = {
       id: randomUUID(),
       ledgerId: change.ledgerId,
       versionId: change.versionId,
-      changeNumber: existingForLedger.length + 1,
+      changeNumber: this.changes.filter((c) => c.ledgerId === change.ledgerId).length + 1,
       actorId: ctx.actorId,
       source: ctx.source,
-      kind: change.kind,
+      kind: isSave ? "edit" : "action",
       summary: change.summary,
-      command: structuredClone(change.command),
-      revisionBefore: change.revisionBefore ?? null,
-      revisionAfter: change.revisionAfter ?? null,
-      beforeData: change.beforeData ? cloneLedgerData(change.beforeData) : null,
+      command,
+      revisionBefore: isSave ? change.expectedRevision : null,
+      revisionAfter: isSave ? saved.revision : null,
+      beforeData,
       undoneAt: null,
       undoneByChangeId: null,
-      createdAt,
+      createdAt: new Date(Date.UTC(2026, 0, 1, 0, 0, this.clockTick)).toISOString(),
     };
     this.changes.push(row);
-    return structuredClone(row);
+    if (appliedKey) this.appliedKeys.add(appliedKey);
+    if (original) {
+      original.undoneAt = new Date().toISOString();
+      original.undoneByChangeId = row.id;
+    }
+    return { ok: true, revision: saved.revision, changeId: row.id };
+  }
+
+  async hasAppliedKey(actorId: string, idempotencyKey: string): Promise<boolean> {
+    return this.appliedKeys.has(this.compositeKey(actorId, idempotencyKey));
+  }
+
+  private compositeKey(actorId: string, idempotencyKey: string): string {
+    return `${actorId}\u0000${idempotencyKey}`;
   }
 
   async loadChange(changeId: string): Promise<LedgerChangeRow | null> {
@@ -167,27 +223,6 @@ export class InMemoryLedgerStore implements LedgerStore {
       (c) => c.versionId === versionId && c.kind === "edit" && c.revisionBefore === revisionAfter,
     );
     return next?.beforeData ? cloneLedgerData(next.beforeData) : null;
-  }
-
-  async claimUndo(changeId: string): Promise<boolean> {
-    const row = this.changes.find((c) => c.id === changeId);
-    if (!row || row.undoneAt !== null) return false;
-    row.undoneAt = new Date().toISOString();
-    return true;
-  }
-
-  async releaseUndo(changeId: string): Promise<void> {
-    const row = this.changes.find((c) => c.id === changeId);
-    if (row && row.undoneByChangeId === null) {
-      row.undoneAt = null;
-    }
-  }
-
-  async linkUndo(originalId: string, undoId: string): Promise<void> {
-    const row = this.changes.find((c) => c.id === originalId);
-    if (row) {
-      row.undoneByChangeId = undoId;
-    }
   }
 }
 
@@ -227,6 +262,7 @@ export class PostgresLedgerStore implements LedgerStore {
     };
   }
 
+  /** Saves without a history entry, for edits made outside the agent tools. */
   async saveVersion(
     ledgerId: string,
     versionId: string,
@@ -245,6 +281,7 @@ export class PostgresLedgerStore implements LedgerStore {
     return { ok: true, revision: row.revision };
   }
 
+  /** Publishes without a history entry, for publishing outside the agent tools. */
   async publishVersion(ledgerId: string, versionId: string, expectedRevision: number): Promise<MutateVersionResult> {
     const { rows } = await this.pool.query(
       `SELECT ok, code, message, revision
@@ -258,30 +295,41 @@ export class PostgresLedgerStore implements LedgerStore {
     return { ok: true, revision: row.revision };
   }
 
-  async insertChange(ctx: AgentContext, change: ChangeInsert): Promise<LedgerChangeRow> {
+  async commitChange(ctx: AgentContext, change: ChangeCommit): Promise<CommitResult> {
+    const save = change.operation === "save" ? change : null;
     const { rows } = await this.pool.query(
-      `INSERT INTO public.ledger_changes
-         (ledger_id, version_id, change_number, actor_id, source, kind, summary, command, revision_before, revision_after, before_data)
-       VALUES (
-         $1, $2,
-         (SELECT COALESCE(MAX(change_number), 0) + 1 FROM public.ledger_changes WHERE ledger_id = $1),
-         $3, $4, $5, $6, $7::jsonb, $8, $9, $10::jsonb
-       )
-       RETURNING *`,
+      `SELECT ok, code, message, revision, change_id
+       FROM public.commit_ledger_change($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10::jsonb, $11::jsonb, $12)`,
       [
         change.ledgerId,
         change.versionId,
+        change.operation,
+        change.expectedRevision,
+        save ? JSON.stringify(save.data) : null,
         ctx.actorId,
         ctx.source,
-        change.kind,
+        ctx.idempotencyKey || null,
         change.summary,
         JSON.stringify(change.command),
-        change.revisionBefore ?? null,
-        change.revisionAfter ?? null,
-        change.beforeData ? JSON.stringify(change.beforeData) : null,
+        save ? JSON.stringify(save.beforeData) : null,
+        save?.undoesChangeId ?? null,
       ],
     );
-    return mapChangeRow(rows[0]);
+    const row = rows[0];
+    if (!row?.ok) {
+      return { ok: false, code: row?.code ?? "validation", message: row?.message ?? "Commit failed" };
+    }
+    return { ok: true, revision: row.revision, changeId: row.change_id };
+  }
+
+  async hasAppliedKey(actorId: string, idempotencyKey: string): Promise<boolean> {
+    const { rows } = await this.pool.query(
+      `SELECT EXISTS (
+         SELECT 1 FROM public.ledger_changes WHERE actor_id = $1 AND idempotency_key = $2
+       ) AS applied`,
+      [actorId, idempotencyKey],
+    );
+    return Boolean(rows[0]?.applied);
   }
 
   async loadChange(changeId: string): Promise<LedgerChangeRow | null> {
@@ -316,19 +364,6 @@ export class PostgresLedgerStore implements LedgerStore {
       [versionId, revisionAfter],
     );
     return rows[0]?.before_data ?? null;
-  }
-
-  async claimUndo(changeId: string): Promise<boolean> {
-    const { rows } = await this.pool.query(`SELECT public.claim_ledger_undo($1) AS claimed`, [changeId]);
-    return Boolean(rows[0]?.claimed);
-  }
-
-  async releaseUndo(changeId: string): Promise<void> {
-    await this.pool.query(`SELECT public.release_ledger_undo($1)`, [changeId]);
-  }
-
-  async linkUndo(originalId: string, undoId: string): Promise<void> {
-    await this.pool.query(`SELECT public.link_ledger_undo($1, $2)`, [originalId, undoId]);
   }
 }
 

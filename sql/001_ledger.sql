@@ -50,7 +50,16 @@ CREATE TABLE IF NOT EXISTS public.ledger_changes (
 CREATE INDEX IF NOT EXISTS idx_ledger_changes_ledger_created
   ON public.ledger_changes (ledger_id, created_at DESC);
 
--- Optimistic-concurrency save or publish for a ledger version.
+-- The Idempotency-Key that produced a change. Each key can land one change per actor, ever,
+-- so a retry cannot apply a saved change again whatever happened to its reservation.
+ALTER TABLE public.ledger_changes ADD COLUMN IF NOT EXISTS idempotency_key TEXT;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ledger_changes_idempotency_key
+  ON public.ledger_changes (actor_id, idempotency_key)
+  WHERE idempotency_key IS NOT NULL;
+
+-- Optimistic-concurrency save or publish for a ledger version. Writes no history entry:
+-- agent changes go through commit_ledger_change.
 CREATE OR REPLACE FUNCTION public.mutate_ledger_version(
   p_ledger_id UUID,
   p_version_id UUID,
@@ -105,6 +114,92 @@ BEGIN
   RETURN QUERY SELECT false, 'validation'::TEXT, 'Unsupported operation'::TEXT, v_row.revision;
 END;
 $$;
+
+-- Saves or publishes a version, records its history entry, and (for an undo) marks the
+-- original change undone, all in one transaction. If any part fails, none of it happens.
+CREATE OR REPLACE FUNCTION public.commit_ledger_change(
+  p_ledger_id UUID,
+  p_version_id UUID,
+  p_operation TEXT,
+  p_expected_revision INTEGER,
+  p_data JSONB,
+  p_actor_id UUID,
+  p_source TEXT,
+  p_idempotency_key TEXT,
+  p_summary TEXT,
+  p_command JSONB,
+  p_before_data JSONB DEFAULT NULL,
+  p_undoes_change_id UUID DEFAULT NULL
+)
+RETURNS TABLE (ok BOOLEAN, code TEXT, message TEXT, revision INTEGER, change_id UUID)
+LANGUAGE plpgsql
+SET search_path = public
+AS $$
+DECLARE
+  v_saved RECORD;
+  v_change_id UUID;
+BEGIN
+  -- One commit at a time per ledger keeps change numbers unique and makes the checks below hold.
+  PERFORM 1 FROM public.ledgers WHERE id = p_ledger_id FOR NO KEY UPDATE;
+
+  IF p_idempotency_key IS NOT NULL AND EXISTS (
+    SELECT 1 FROM public.ledger_changes c
+    WHERE c.actor_id = p_actor_id AND c.idempotency_key = p_idempotency_key
+  ) THEN
+    RETURN QUERY SELECT false, 'already_applied'::TEXT, 'This Idempotency-Key already changed the ledger'::TEXT,
+      NULL::INTEGER, NULL::UUID;
+    RETURN;
+  END IF;
+
+  IF p_undoes_change_id IS NOT NULL THEN
+    PERFORM 1 FROM public.ledger_changes c
+    WHERE c.id = p_undoes_change_id AND c.undone_at IS NULL AND c.undone_by_change_id IS NULL
+    FOR UPDATE;
+    IF NOT FOUND THEN
+      RETURN QUERY SELECT false, 'already_undone'::TEXT, 'Change was already undone'::TEXT,
+        NULL::INTEGER, NULL::UUID;
+      RETURN;
+    END IF;
+  END IF;
+
+  SELECT * INTO v_saved
+  FROM public.mutate_ledger_version(p_ledger_id, p_version_id, p_operation, p_expected_revision, p_data);
+  IF NOT v_saved.ok THEN
+    RETURN QUERY SELECT false, v_saved.code, v_saved.message, v_saved.revision, NULL::UUID;
+    RETURN;
+  END IF;
+
+  INSERT INTO public.ledger_changes
+    (ledger_id, version_id, change_number, actor_id, source, kind, summary, command,
+     revision_before, revision_after, before_data, idempotency_key)
+  VALUES (
+    p_ledger_id,
+    p_version_id,
+    (SELECT COALESCE(MAX(c.change_number), 0) + 1 FROM public.ledger_changes c WHERE c.ledger_id = p_ledger_id),
+    p_actor_id,
+    p_source,
+    CASE p_operation WHEN 'publish' THEN 'action' ELSE 'edit' END,
+    p_summary,
+    p_command,
+    CASE p_operation WHEN 'publish' THEN NULL ELSE p_expected_revision END,
+    CASE p_operation WHEN 'publish' THEN NULL ELSE v_saved.revision END,
+    p_before_data,
+    p_idempotency_key
+  )
+  RETURNING id INTO v_change_id;
+
+  IF p_undoes_change_id IS NOT NULL THEN
+    UPDATE public.ledger_changes c
+    SET undone_at = now(), undone_by_change_id = v_change_id
+    WHERE c.id = p_undoes_change_id;
+  END IF;
+
+  RETURN QUERY SELECT true, 'ok'::TEXT, v_saved.message, v_saved.revision, v_change_id;
+END;
+$$;
+
+-- The three undo functions below are kept only for library versions that predate
+-- commit_ledger_change, so the SQL can be applied before the code is upgraded.
 
 -- Atomically claims a change row for undo so two concurrent undos cannot both apply.
 CREATE OR REPLACE FUNCTION public.claim_ledger_undo(p_change_id UUID)

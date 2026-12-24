@@ -42,7 +42,8 @@ export async function previewUndo(
 
 /**
  * Restores what one agent change replaced, logged as its own compensating change.
- * Claims the change atomically first so two concurrent undos cannot both apply.
+ * The restore, its history entry and the original's undone mark are one commit, so two
+ * concurrent undos cannot both apply and a failed undo leaves the change undoable.
  * Refuses with `stale` if later un-undone changes sit on top of it, listing them
  * so the caller can undo in LIFO order instead of silently clobbering later edits.
  */
@@ -52,19 +53,7 @@ export async function undoChange(
   changeId: string,
 ): Promise<ToolResult> {
   const change = await loadUndoableChange(store, ctx, changeId);
-  if ("ok" in change) return change;
-
-  if (!(await store.claimUndo(change.id))) return alreadyUndone(change);
-
-  let result: ToolResult | undefined;
-  try {
-    result = await undoEditChange(store, ctx, change);
-    return result;
-  } finally {
-    if (!result?.ok) {
-      await store.releaseUndo(change.id);
-    }
-  }
+  return "ok" in change ? change : undoEditChange(store, ctx, change);
 }
 
 async function undoEditChange(
@@ -87,34 +76,31 @@ async function undoEditChange(
     return staleFailure(store, change, version.id);
   }
 
-  const saved = await store.saveVersion(change.ledgerId, version.id, version.revision, change.beforeData);
-  if (!saved.ok) {
-    return saved.code === "conflict"
-      ? staleFailure(store, change, version.id)
-      : fail(saved.code, saved.message);
-  }
-
   const summary = `Undid: ${change.summary}`;
-  const undoRow = await store.insertChange(ctx, {
+  const committed = await store.commitChange(ctx, {
     ledgerId: change.ledgerId,
     versionId: version.id,
-    kind: "edit",
+    operation: "save",
+    expectedRevision: version.revision,
+    data: change.beforeData,
+    beforeData: version.data,
     summary,
     command: { kind: "undo", change_id: change.id },
-    revisionBefore: version.revision,
-    revisionAfter: saved.revision,
-    beforeData: version.data,
+    undoesChangeId: change.id,
   });
-  await store.linkUndo(change.id, undoRow.id);
+  if (!committed.ok) {
+    if (committed.code === "conflict") return staleFailure(store, change, version.id);
+    return committed.code === "already_undone" ? alreadyUndone(change) : fail(committed.code, committed.message);
+  }
 
   return {
     ok: true,
-    changeId: undoRow.id,
+    changeId: committed.changeId,
     summary,
     data: {
       ledgerId: change.ledgerId,
       versionId: version.id,
-      revision: saved.revision,
+      revision: committed.revision,
       undoneChangeId: change.id,
     },
   };
@@ -134,6 +120,9 @@ async function staleFailure(
   change: LedgerChangeRow,
   versionId: string,
 ): Promise<ToolFailure> {
+  const current = await store.loadChange(change.id);
+  if (current && isUndone(current)) return alreadyUndone(change);
+
   const rows = await store.listLaterChanges(change.ledgerId, versionId, change.createdAt);
   const laterIds = new Set(rows.map((row) => row.id));
   const later = rows

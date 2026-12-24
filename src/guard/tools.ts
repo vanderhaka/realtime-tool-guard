@@ -146,7 +146,6 @@ export function createLedgerTools(store: LedgerStore): readonly ToolDefinition[]
       if (!version) return fail("not_found", "Ledger version not found.");
       if (version.isPublished) return fail("published", "Published versions are locked and cannot be edited.");
 
-      const before = cloneLedgerData(version.data);
       const next = cloneLedgerData(version.data);
 
       let targetGroup = next.groups.find((g) => g.name.toLowerCase() === input.group.toLowerCase());
@@ -166,25 +165,23 @@ export function createLedgerTools(store: LedgerStore): readonly ToolDefinition[]
       };
       targetGroup.items.push(item);
 
-      const saved = await store.saveVersion(input.ledgerId, version.id, version.revision, next);
-      if (!saved.ok) return fail(saved.code, saved.message);
-
       const summary = `Added ${item.quantity} ${item.unit} of ${item.name} to ${targetGroup.name}.`;
-      const change = await store.insertChange(ctx, {
+      const saved = await store.commitChange(ctx, {
         ledgerId: input.ledgerId,
         versionId: version.id,
-        kind: "edit",
+        operation: "save",
+        expectedRevision: version.revision,
+        data: next,
+        beforeData: version.data,
         summary,
         command: { kind: "add_item", itemId: item.id, group: targetGroup.name },
-        revisionBefore: version.revision,
-        revisionAfter: saved.revision,
-        beforeData: before,
       });
+      if (!saved.ok) return fail(saved.code, saved.message);
 
       return {
         ok: true,
         summary,
-        changeId: change.id,
+        changeId: saved.changeId,
         data: { itemId: item.id, revision: saved.revision, totals: computeLedgerTotal(next) },
       };
     },
@@ -218,7 +215,6 @@ export function createLedgerTools(store: LedgerStore): readonly ToolDefinition[]
       const resolved = resolveItemOrFail(version.data, input);
       if (!resolved.ok) return resolved;
 
-      const before = cloneLedgerData(version.data);
       const next = cloneLedgerData(version.data);
       const group = next.groups.find((g) => g.name === resolved.group)!;
       const target = group.items.find((i) => i.id === resolved.item.id)!;
@@ -237,25 +233,23 @@ export function createLedgerTools(store: LedgerStore): readonly ToolDefinition[]
         updates.push(input.label ? `label to "${input.label}"` : "cleared label");
       }
 
-      const saved = await store.saveVersion(input.ledgerId, version.id, version.revision, next);
-      if (!saved.ok) return fail(saved.code, saved.message);
-
       const summary = `Updated ${target.name} in ${group.name}: set ${updates.join(", ")}.`;
-      const change = await store.insertChange(ctx, {
+      const saved = await store.commitChange(ctx, {
         ledgerId: input.ledgerId,
         versionId: version.id,
-        kind: "edit",
+        operation: "save",
+        expectedRevision: version.revision,
+        data: next,
+        beforeData: version.data,
         summary,
         command: { kind: "update_item", itemId: target.id },
-        revisionBefore: version.revision,
-        revisionAfter: saved.revision,
-        beforeData: before,
       });
+      if (!saved.ok) return fail(saved.code, saved.message);
 
       return {
         ok: true,
         summary,
-        changeId: change.id,
+        changeId: saved.changeId,
         data: { itemId: target.id, revision: saved.revision, totals: computeLedgerTotal(next) },
       };
     },
@@ -300,32 +294,29 @@ export function createLedgerTools(store: LedgerStore): readonly ToolDefinition[]
       const resolved = resolveItemOrFail(version.data, input);
       if (!resolved.ok) return resolved;
 
-      const before = cloneLedgerData(version.data);
       const next = cloneLedgerData(version.data);
       const group = next.groups.find((g) => g.name === resolved.group)!;
       group.items = group.items.filter((i) => i.id !== resolved.item.id);
 
-      const saved = await store.saveVersion(input.ledgerId, version.id, version.revision, next);
+      const summary = `Removed ${resolved.item.name} from ${resolved.group}.`;
+      const saved = await store.commitChange(ctx, {
+        ledgerId: input.ledgerId,
+        versionId: version.id,
+        operation: "save",
+        expectedRevision: version.revision,
+        data: next,
+        beforeData: version.data,
+        summary,
+        command: { kind: "remove_item", itemId: resolved.item.id },
+      });
       if (!saved.ok) {
         return saved.code === "conflict" ? fail("stale_preview", STALE_PREVIEW_MESSAGE) : fail(saved.code, saved.message);
       }
 
-      const summary = `Removed ${resolved.item.name} from ${resolved.group}.`;
-      const change = await store.insertChange(ctx, {
-        ledgerId: input.ledgerId,
-        versionId: version.id,
-        kind: "edit",
-        summary,
-        command: { kind: "remove_item", itemId: resolved.item.id },
-        revisionBefore: version.revision,
-        revisionAfter: saved.revision,
-        beforeData: before,
-      });
-
       return {
         ok: true,
         summary,
-        changeId: change.id,
+        changeId: saved.changeId,
         data: { removedItemId: resolved.item.id, revision: saved.revision, totals: computeLedgerTotal(next) },
       };
     },
@@ -377,27 +368,26 @@ export function createLedgerTools(store: LedgerStore): readonly ToolDefinition[]
         return fail("stale_preview", STALE_PREVIEW_MESSAGE);
       }
 
-      const published = await store.publishVersion(ledgerId, version.id, version.revision);
+      const totals = computeLedgerTotal(version.data);
+      const summary = `Published version ${version.versionNumber} ($${totals.subtotal.toFixed(2)}). It is now locked.`;
+      const published = await store.commitChange(ctx, {
+        ledgerId,
+        versionId: version.id,
+        operation: "publish",
+        expectedRevision: version.revision,
+        summary,
+        command: { kind: "action", tool: "publish_ledger", versionId: version.id },
+      });
       if (!published.ok) {
         return published.code === "conflict"
           ? fail("stale_preview", STALE_PREVIEW_MESSAGE)
           : fail(published.code, published.message);
       }
 
-      const totals = computeLedgerTotal(version.data);
-      const summary = `Published version ${version.versionNumber} ($${totals.subtotal.toFixed(2)}). It is now locked.`;
-      const change = await store.insertChange(ctx, {
-        ledgerId,
-        versionId: version.id,
-        kind: "action",
-        summary,
-        command: { kind: "action", tool: "publish_ledger", versionId: version.id },
-      });
-
       return {
         ok: true,
         summary,
-        changeId: change.id,
+        changeId: published.changeId,
         undoable: false,
         data: { versionId: version.id, revision: published.revision },
       };
@@ -442,7 +432,14 @@ export function createToolExecutor(store: LedgerStore, idempotency: IdempotencyS
     if (tool.annotations.readOnly) {
       return tool.run(ctx, parsed.data);
     }
-    return runOnce(idempotency, ctx, tool.name, parsed.data, () => tool.run(ctx, parsed.data));
+    return runOnce(
+      idempotency,
+      ctx,
+      tool.name,
+      parsed.data,
+      () => tool.run(ctx, parsed.data),
+      async () => Boolean(ctx.idempotencyKey) && store.hasAppliedKey(ctx.actorId, ctx.idempotencyKey!),
+    );
   }
 
   async function previewTool(ctx: AgentContext, tool: ToolDefinition, rawInput: unknown): Promise<ToolPreview> {
