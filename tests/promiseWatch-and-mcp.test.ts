@@ -58,6 +58,59 @@ describe("saysMutationOccurred & createPromiseWatch", () => {
   });
 });
 
+describe("createPromiseWatch and look-ups", () => {
+  const says = (id: string, transcript: string) => ({ id, type: "message", role: "assistant", content: [{ transcript }] });
+  const calls = (name?: string) => ({ id: `fc_${name}`, type: "function_call", ...(name ? { name } : {}) });
+
+  /** Runs one user turn, then each response in order, and returns the replies flagged as untrue. */
+  function flagged(
+    responses: Array<Array<ReturnType<typeof says> | ReturnType<typeof calls>>>,
+    options: { readOnlyTools?: readonly string[] } = {},
+  ): string[] {
+    const broken: string[] = [];
+    const watch = createPromiseWatch({ onBroken: (id) => broken.push(id), remind: () => undefined, ...options });
+    watch.history([{ type: "message", role: "user", itemId: "u1", content: [{ type: "input_audio", transcript: "Set relay to 10" }] }]);
+    responses.forEach((output, index) => {
+      watch.event({ type: "response.done", response: { id: `r${index}`, status: "completed", output } });
+    });
+    watch.dispose();
+    return broken;
+  }
+
+  it.each(["get_ledger", "list_changes"])("flags a claimed change after only %s", (name) => {
+    expect(flagged([[calls(name)], [says("a1", "Done, updated!")]])).toEqual(["a1"]);
+  });
+
+  it.each(["add_item", "update_item", "remove_item", "undo_change", "publish_ledger"])("trusts the claim after %s", (name) => {
+    expect(flagged([[calls("get_ledger")], [calls(name)], [says("a1", "Done, updated!")]])).toEqual([]);
+    expect(flagged([[calls(name)], [calls("get_ledger")], [says("a1", "Done, updated!")]])).toEqual([]);
+    expect(flagged([[calls(name), calls("get_ledger")], [says("a1", "Done, updated!")]])).toEqual([]);
+  });
+
+  it("does not flag a promise spoken alongside the look-up that starts the work", () => {
+    expect(
+      flagged([[says("a1", "I'll update that now."), calls("get_ledger")], [calls("update_item")], [says("a2", "Done!")]]),
+    ).toEqual([]);
+  });
+
+  it("trusts tools it does not know and calls with no name", () => {
+    expect(flagged([[calls("send_invoice")], [says("a1", "Done, updated!")]])).toEqual([]);
+    expect(flagged([[calls()], [says("a1", "Done, updated!")]])).toEqual([]);
+  });
+
+  it("uses the caller's own list of look-up tools", () => {
+    expect(flagged([[calls("find_client")], [says("a1", "Done, updated!")]], { readOnlyTools: ["find_client"] })).toEqual(["a1"]);
+  });
+
+  it("knows every read-only tool the library ships", () => {
+    const { tools } = createToolExecutor(new InMemoryLedgerStore(), new InMemoryIdempotencyStore());
+    for (const tool of tools) {
+      const expected = tool.annotations.readOnly ? ["a1"] : [];
+      expect(flagged([[calls(tool.name)], [says("a1", "Done, updated!")]])).toEqual(expected);
+    }
+  });
+});
+
 describe("MCP tool scoping", () => {
   it("excludes confirm-gated tools from MCP and separates read vs write scopes", () => {
     const store = new InMemoryLedgerStore();

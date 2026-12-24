@@ -53,6 +53,17 @@ jobs:
           psql -h 127.0.0.1 -U postgres -d guard_test -v ON_ERROR_STOP=1 -f sql/003_idempotency.sql
           psql -h 127.0.0.1 -U postgres -d guard_test -v ON_ERROR_STOP=1 -f sql/tests/contract.sql
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+      - name: Run the TypeScript stores against Postgres
+        env:
+          GUARD_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/guard_test
+        run: npx vitest run tests/postgres.test.ts
+
   tlc-model-check:
     name: TLA+ / TLC Formal Verification
     runs-on: ubuntu-latest

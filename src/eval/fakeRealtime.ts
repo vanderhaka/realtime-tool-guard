@@ -162,7 +162,7 @@ export class FakeRealtimeHarness {
       response: {
         id: `resp_${this.responseCounter}`,
         status: "completed",
-        output: [{ id: `fc_${this.responseCounter}`, type: "function_call" }],
+        output: [{ id: `fc_${this.responseCounter}`, type: "function_call", name }],
       },
     });
 

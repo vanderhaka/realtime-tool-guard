@@ -52,6 +52,11 @@ export function requestHash(toolName: string, input: unknown): string {
  * (such as a retried delete). A failed or refused call releases the key so a
  * corrected retry can run. If storing the result fails after a mutation landed,
  * the key is marked `mutated` so no retry can ever take over and double-apply.
+ *
+ * `hasApplied` reports whether this key already saved a change. It is asked when a
+ * call fails or is refused, because the save may have gone through before the reply
+ * was lost, or in an earlier call whose worker died. If it cannot answer, the key
+ * stays reserved instead of being freed on a guess.
  */
 export async function runOnce(
   store: IdempotencyStore,
@@ -59,6 +64,7 @@ export async function runOnce(
   toolName: string,
   input: unknown,
   run: () => Promise<ToolResult>,
+  hasApplied: () => Promise<boolean> = async () => false,
 ): Promise<ToolResult> {
   if (!ctx.idempotencyKey) return run();
 
@@ -71,13 +77,7 @@ export async function runOnce(
       message: "This call is still running. Wait a moment, then check list_changes before retrying.",
     };
   }
-  if (reservation.state === "mutated") {
-    return {
-      ok: false,
-      code: "in_progress",
-      message: "This change already ran; check list_changes before retrying.",
-    };
-  }
+  if (reservation.state === "mutated") return alreadyRan();
   if (reservation.state === "conflict") {
     return {
       ok: false,
@@ -90,17 +90,40 @@ export async function runOnce(
   try {
     result = await run();
   } catch (runError) {
-    await store.release(ctx.actorId, ctx.idempotencyKey).catch(() => undefined);
+    if (await settleFailedCall(store, ctx.actorId, ctx.idempotencyKey, hasApplied)) return alreadyRan();
     throw runError;
   }
 
   if (!result.ok) {
-    await store.release(ctx.actorId, ctx.idempotencyKey).catch(() => undefined);
+    if (await settleFailedCall(store, ctx.actorId, ctx.idempotencyKey, hasApplied)) return alreadyRan();
     return result;
   }
 
   await completeWithFallback(store, ctx.actorId, ctx.idempotencyKey, result);
   return result;
+}
+
+const alreadyRan = (): ToolResult => ({
+  ok: false,
+  code: "in_progress",
+  message: "This change already ran; check list_changes before retrying.",
+});
+
+/** Frees the key if nothing was saved under it. Returns true when a change was saved. */
+async function settleFailedCall(
+  store: IdempotencyStore,
+  actorId: string,
+  key: string,
+  hasApplied: () => Promise<boolean>,
+): Promise<boolean> {
+  let applied: boolean;
+  try {
+    applied = await hasApplied();
+  } catch {
+    return false;
+  }
+  await (applied ? store.markMutated(actorId, key) : store.release(actorId, key)).catch(() => undefined);
+  return applied;
 }
 
 async function completeWithFallback(

@@ -41,10 +41,15 @@ export function saysMutationOccurred(reply: string): boolean {
 
 export const REMINDER_DELAY_MS = 1_000;
 
+/** The library's tools that only look things up, so calling one never backs up "Done, updated!". */
+export const READ_ONLY_TOOLS: readonly string[] = ["get_ledger", "list_changes"];
+
 export type RealtimeOutputItem = {
   id?: string;
   type?: string;
   role?: string;
+  /** The tool's name on a `function_call` item. */
+  name?: string;
   content?: Array<{ transcript?: string | null; text?: string }>;
 };
 
@@ -87,7 +92,9 @@ type Watched = {
 /**
  * Watches a realtime voice session's server events for a "broken promise":
  * a completed assistant reply claiming state changed (or will change) when no
- * tool call occurred since the user last spoke.
+ * tool that can change it was called since the user last spoke. Calls to
+ * `readOnlyTools` do not count. Any other call does, including one with no name,
+ * so list your own look-up tools here if you add some.
  *
  * Marks the reply via `onBroken(itemId)` and schedules a single recovery
  * reminder (`remind()`) shortly after playback finishes (`output_audio_buffer.stopped`).
@@ -98,10 +105,12 @@ export function createPromiseWatch({
   onBroken,
   remind,
   delayMs = REMINDER_DELAY_MS,
+  readOnlyTools = READ_ONLY_TOOLS,
 }: {
   onBroken: (itemId: string) => void;
   remind: () => void;
   delayMs?: number;
+  readOnlyTools?: readonly string[];
 }) {
   let clock = 0;
   const turns = new Map<string, { at: number; words: Words }>();
@@ -162,8 +171,10 @@ export function createPromiseWatch({
   const replyDone = (response: NonNullable<RealtimeServerEvent["response"]>) => {
     clock += 1;
     const output = response.output ?? [];
-    if (output.some((item) => item.type === "function_call")) {
-      toolAt = clock;
+    const calls = output.filter((item) => item.type === "function_call");
+    if (calls.length > 0) {
+      if (calls.some((call) => !call.name || !readOnlyTools.includes(call.name))) toolAt = clock;
+      // Even a look-up means the turn is still going, so nothing said so far is judged yet.
       silence();
       return;
     }

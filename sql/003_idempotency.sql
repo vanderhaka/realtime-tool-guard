@@ -7,6 +7,8 @@
 --     (even if the mutated entity no longer exists, e.g. a retried delete).
 --   - Retry with the same key and a DIFFERENT request hash gets state = 'conflict'.
 --   - A pending reservation older than 2 minutes (crashed worker) can be taken over.
+--     If the crashed worker had already saved its change, commit_ledger_change
+--     (sql/001_ledger.sql) refuses to apply that key again.
 --   - A call that mutated state but failed to store its result is marked 'mutated'
 --     so retries never take it over and double-apply.
 

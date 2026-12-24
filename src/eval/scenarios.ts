@@ -87,8 +87,18 @@ export async function runAllEvalScenarios(): Promise<EvalScenarioResult[]> {
           const relay = version?.data.groups[0].items.find((i) => i.id === "item-relay");
           assert.equal(relay?.quantity, 12);
 
+          // Looking the ledger up does not back up a claim that it changed.
+          harness.onReminder(() => undefined);
+          harness.userSays("Set the Cable in Zone B to 50.");
+          const lookup = await harness.callTool("get_ledger", { ledgerId: LEDGER_ID });
+          assert.equal(lookup.ok, true);
+          harness.assistantSpeaks("Done, updated!");
+          await harness.flushTimers(30);
+          assert.equal(harness.telemetry.brokenPromisesDetected, 2);
+          assert.equal(harness.telemetry.brokenPromiseRecoveries, 2);
+
           return {
-            details: "Detected 1 skipped tool call, fired 1 recovery reminder (0 false positives), mutated Relay -> 12",
+            details: "Detected 2 false claims (no tool call, look-up only), reminded once each (0 false positives), mutated Relay -> 12",
             telemetry: harness.telemetry,
           };
         } finally {

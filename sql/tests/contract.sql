@@ -24,6 +24,8 @@ DECLARE
   v_code TEXT;
   v_msg TEXT;
   v_rev INTEGER;
+  v_change UUID;
+  v_undo UUID;
 BEGIN
   -- 1. Ledger + optimistic concurrency + publish lock
   INSERT INTO public.ledgers (title) VALUES ('Warehouse Audit') RETURNING id INTO v_ledger;
@@ -134,6 +136,48 @@ BEGIN
   PERFORM public.release_agent_idempotency_key(v_actor, 'key-3');
   v_res := public.reserve_agent_idempotency_key(v_actor, 'key-3', 'hash-ddd');
   ASSERT v_res->>'state' = 'reserved', 'Expected released key to be re-reservable';
+
+  -- 5. A change and its history entry are saved together, once per Idempotency-Key
+  INSERT INTO public.ledgers (title) VALUES ('Commit Audit') RETURNING id INTO v_ledger;
+  INSERT INTO public.ledger_versions (ledger_id, version_number) VALUES (v_ledger, 1) RETURNING id INTO v_ver;
+
+  SELECT ok, revision, change_id INTO v_ok, v_rev, v_change
+  FROM public.commit_ledger_change(v_ledger, v_ver, 'save', 1, '{"groups": [{"name": "Zone A", "items": []}]}'::jsonb,
+    v_actor, 'mcp', 'commit-1', 'Added Zone A', '{"kind": "add"}'::jsonb, '{"groups": []}'::jsonb);
+  ASSERT v_ok AND v_rev = 2, 'Expected commit to bump revision to 2';
+  ASSERT (SELECT revision_before = 1 AND revision_after = 2 AND kind = 'edit' AND change_number = 1
+          FROM public.ledger_changes WHERE id = v_change), 'Expected commit to record its history entry';
+
+  SELECT ok, code INTO v_ok, v_code
+  FROM public.commit_ledger_change(v_ledger, v_ver, 'save', 2, '{"groups": []}'::jsonb,
+    v_actor, 'mcp', 'commit-1', 'Retry', '{"kind": "add"}'::jsonb, '{"groups": []}'::jsonb);
+  ASSERT NOT v_ok AND v_code = 'already_applied', 'Expected a used key to be refused';
+
+  SELECT ok, code INTO v_ok, v_code
+  FROM public.commit_ledger_change(v_ledger, v_ver, 'save', 1, '{"groups": []}'::jsonb,
+    v_actor, 'mcp', 'commit-2', 'Stale', '{"kind": "add"}'::jsonb, '{"groups": []}'::jsonb);
+  ASSERT NOT v_ok AND v_code = 'conflict', 'Expected a stale commit to be refused';
+
+  -- An unknown source breaks the history entry, so the save must not survive either
+  BEGIN
+    PERFORM public.commit_ledger_change(v_ledger, v_ver, 'save', 2, '{"groups": []}'::jsonb,
+      v_actor, 'unknown', 'commit-3', 'Broken history', '{"kind": "add"}'::jsonb, '{"groups": []}'::jsonb);
+    ASSERT false, 'Expected the broken history entry to raise';
+  EXCEPTION WHEN check_violation THEN NULL;
+  END;
+  ASSERT (SELECT revision FROM public.ledger_versions WHERE id = v_ver) = 2, 'Expected the save to roll back';
+  ASSERT (SELECT count(*) FROM public.ledger_changes WHERE ledger_id = v_ledger) = 1, 'Expected one history entry';
+
+  SELECT ok, change_id INTO v_ok, v_undo
+  FROM public.commit_ledger_change(v_ledger, v_ver, 'save', 2, '{"groups": []}'::jsonb,
+    v_actor, 'mcp', NULL, 'Undid', '{"kind": "undo"}'::jsonb, '{"groups": []}'::jsonb, v_change);
+  ASSERT v_ok AND (SELECT undone_at IS NOT NULL AND undone_by_change_id = v_undo
+                   FROM public.ledger_changes WHERE id = v_change), 'Expected undo to mark the original undone';
+
+  SELECT ok, code INTO v_ok, v_code
+  FROM public.commit_ledger_change(v_ledger, v_ver, 'save', 3, '{"groups": []}'::jsonb,
+    v_actor, 'mcp', NULL, 'Undid again', '{"kind": "undo"}'::jsonb, '{"groups": []}'::jsonb, v_change);
+  ASSERT NOT v_ok AND v_code = 'already_undone', 'Expected a second undo to be refused';
 
   RAISE NOTICE 'ALL POSTGRES CONTRACT ASSERTIONS PASSED';
 END $$;

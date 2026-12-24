@@ -32,9 +32,9 @@ flowchart LR
 | Layer | Files | What it enforces |
 | --- | --- | --- |
 | **TLA+ Formal Model** | [`formal/voice-budget/VoiceBudget.tla`](formal/voice-budget/VoiceBudget.tla), [`scripts/verify-voice-budget.sh`](scripts/verify-voice-budget.sh) | Exhaustively checks 10 safety invariants across browser events, route handlers, upstream Realtime hang-ups, and network faults (~4.3M distinct states) plus 11 historical bug replays & mutation checks. |
-| **PostgreSQL Budget & Idempotency RPCs** | [`sql/001_ledger.sql`](sql/001_ledger.sql), [`sql/002_voice_budget.sql`](sql/002_voice_budget.sql), [`sql/003_idempotency.sql`](sql/003_idempotency.sql) | Per-user advisory-lock daily & monthly minute caps, deferred refunds until upstream hang-up confirmation, atomic `Idempotency-Key` + SHA-256 request-hash state machine (`reserved`, `in_progress`, `replay`, `mutated`, `conflict`), and optimistic-concurrency ledger saves. |
-| **Server-Side Tool Guard & Undo** | [`src/guard/`](src/guard/), [`src/ledger/`](src/ledger/) | Fail-closed fuzzy/ordinal/price spoken-name resolution, preview-bound approval gate (`expected_revision` -> `stale_preview`), claim-first stale-checked undo, and MCP scope isolation (`read` vs `write`; `confirm` tools excluded from MCP). |
-| **Voice Session & Promise Watch** | [`src/voice/`](src/voice/) | Server-confirmed `hangUpAndSettle`, rollover clock & reconnect budget, and `createPromiseWatch` (detects assistant replies claiming state changed without a tool call and schedules a single delayed recovery reminder). |
+| **PostgreSQL Budget & Idempotency RPCs** | [`sql/001_ledger.sql`](sql/001_ledger.sql), [`sql/002_voice_budget.sql`](sql/002_voice_budget.sql), [`sql/003_idempotency.sql`](sql/003_idempotency.sql) | Per-user advisory-lock daily & monthly minute caps, deferred refunds until upstream hang-up confirmation, atomic `Idempotency-Key` + SHA-256 request-hash state machine (`reserved`, `in_progress`, `replay`, `mutated`, `conflict`), and `commit_ledger_change`, which saves a change and its history entry in one transaction and refuses an `Idempotency-Key` that already changed the ledger. |
+| **Server-Side Tool Guard & Undo** | [`src/guard/`](src/guard/), [`src/ledger/`](src/ledger/) | Fail-closed fuzzy/ordinal/price spoken-name resolution, preview-bound approval gate (`expected_revision` -> `stale_preview`), all-or-nothing stale-checked undo, and MCP scope isolation (`read` vs `write`; `confirm` tools excluded from MCP). |
+| **Voice Session & Promise Watch** | [`src/voice/`](src/voice/) | Server-confirmed `hangUpAndSettle`, rollover clock & reconnect budget, and `createPromiseWatch` (detects assistant replies claiming state changed when no tool that can change it was called, and schedules a single delayed recovery reminder). |
 | **Offline Fake-Realtime Eval Harness** | [`src/eval/`](src/eval/) | Zero-network deterministic scripted transcripts testing skipped tool-call recovery, ambiguous fail-closed handling, retry idempotency/conflicts, approval-bound stale previews, stale undo refusal, and per-session token/tool telemetry. |
 
 ---
@@ -56,6 +56,23 @@ Before shipping the realtime voice budget lifecycle, [`VoiceBudget.tla`](formal/
    - **Fix:** `reportEnd()` retries up to 3 times with backoff while keeping the silenced call open until the report lands so server hang-up can still settle it. Replayed by `replay-finding-c`.
 
 In addition, `scripts/verify-voice-budget.sh` replays 5 earlier production race bugs (including `refund_at_once` bypassing `CapHolds` via `start -> end -> start`), a mutation check (`mutation-no-rereport`), and the timing assumption (`assumption-close-delay`: `END_CLOSE_DELAY_MS > HANG_UP_TIMEOUT_MS`).
+
+---
+
+## What a Retry Can and Can't Do
+
+Every add, update, remove, undo and publish saves the ledger and its history entry together. If either fails, neither happens and the same `Idempotency-Key` can be used again.
+
+Once a change is saved, its key is recorded on the history entry and can never apply another change for that actor. That holds if the reply was lost, if the worker crashed before settling the key, or if the key's reservation has expired. The retry gets the original result when it was stored, and otherwise gets `in_progress` with "This change already ran; check list_changes before retrying." Use a new key for each new change.
+
+`createPromiseWatch` ignores calls to look-up tools when deciding whether a claim is backed up. It knows `get_ledger` and `list_changes`. If you add your own look-up tools, pass the full list as `readOnlyTools: [...READ_ONLY_TOOLS, "find_client"]`. Any tool not on the list counts as one that can change something.
+
+### Upgrading an Existing Database
+
+1. Run `sql/001_ledger.sql` again. It adds an `idempotency_key` column, a unique index and `commit_ledger_change`, keeps your data, and still works with the old code.
+2. Then deploy the new code. It needs `commit_ledger_change`, so don't deploy it first.
+
+If you wrote your own `LedgerStore`, replace `saveVersion`, `publishVersion`, `insertChange`, `claimUndo`, `releaseUndo` and `linkUndo` with `commitChange` and `hasAppliedKey`. If you call `runOnce` yourself, pass `hasApplied` as its last argument to get the same protection.
 
 ---
 
@@ -83,7 +100,12 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f sql/001_ledger.sql
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f sql/002_voice_budget.sql
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f sql/003_idempotency.sql
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f sql/tests/contract.sql
+
+# Run the TypeScript stores against the same throwaway database
+GUARD_TEST_DATABASE_URL="$DATABASE_URL" npx vitest run tests/postgres.test.ts
 ```
+
+Use a throwaway database. Both sets of tests leave rows behind.
 
 ### Run TLA+ / TLC Formal Verification
 
@@ -105,7 +127,7 @@ npm run verify:tla
 
 | Scenario | Category | What it verifies |
 | --- | --- | --- |
-| `skipped-tool-recovery` | Broken-Promise Recovery | Detects assistant claiming mutation without a tool call, ignores conditional questions, fires 1 recovery reminder after audio stops, and verifies ledger state updates. |
+| `skipped-tool-recovery` | Broken-Promise Recovery | Detects assistant claiming mutation without a tool call or after only a look-up, ignores conditional questions, fires 1 recovery reminder after audio stops, and verifies ledger state updates. |
 | `ambiguous-input-fail-closed` | Ambiguous Fail-Closed | Refuses ambiguous spoken item (`code: "ambiguous"` + structured candidates, rev unchanged), then resolves ordinal clarification (`"second sensor"`). |
 | `retry-idempotency-and-conflict` | Idempotency & Conflict | Replays cached `ok: true` result on retried `remove_item` even after item is deleted; blocks key reuse with different payload (`idempotency_conflict`). |
 | `approval-gate-stale-preview` | Approval-Bound Preview | Binds `expected_revision` into approval card; fails closed with `stale_preview` after concurrent edit; succeeds on fresh preview. |
