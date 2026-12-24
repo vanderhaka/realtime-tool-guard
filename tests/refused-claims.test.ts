@@ -131,6 +131,22 @@ describe("a claimed change that was refused", () => {
     expect(s.broken).toEqual(["a1"]);
   });
 
+  it("waits for a late transcript before blaming a refusal for a newer request no tool was called for", () => {
+    for (const [words, reason] of [["Now set the relay to 5", "no_call"], ["", "refused"]] as const) {
+      const s = session();
+      s.user("Set the sensor to 10");
+      s.call("c1");
+      s.result("c1", REFUSED);
+      const transcribed = s.user(null);
+      s.says("a1", "Done, updated!");
+      expect(s.broken).toEqual([]);
+      transcribed(words);
+      vi.advanceTimersByTime(500);
+      expect(s.broken).toEqual(["a1"]);
+      expect(s.reminders).toEqual([reason]);
+    }
+  });
+
   it("waits for the result before judging", () => {
     const refused = session();
     refused.user("Set the relay to 10");

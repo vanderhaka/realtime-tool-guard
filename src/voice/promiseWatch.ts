@@ -204,8 +204,8 @@ export function createPromiseWatch({
     const trusted = tried.filter((call) => outcome(call) === "saved" || outcome(call) === "unknown");
     if (trusted.length > 0) return settled(trusted) ? "backed" : "waiting";
     if (tried.some((call) => outcome(call) === undefined)) return "waiting";
-    if (finished) return "refused";
-    return settled(tried) ? "backed" : "waiting";
+    if (!settled(tried)) return "waiting";
+    return finished ? "refused" : "backed";
   };
 
   const settle = () => {
