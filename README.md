@@ -34,7 +34,7 @@ flowchart LR
 | **TLA+ Formal Model** | [`formal/voice-budget/VoiceBudget.tla`](formal/voice-budget/VoiceBudget.tla), [`scripts/verify-voice-budget.sh`](scripts/verify-voice-budget.sh) | Exhaustively checks 10 safety invariants across browser events, route handlers, upstream Realtime hang-ups, and network faults (~4.3M distinct states) plus 11 historical bug replays & mutation checks. |
 | **PostgreSQL Budget & Idempotency RPCs** | [`sql/001_ledger.sql`](sql/001_ledger.sql), [`sql/002_voice_budget.sql`](sql/002_voice_budget.sql), [`sql/003_idempotency.sql`](sql/003_idempotency.sql) | Per-user advisory-lock daily & monthly minute caps, deferred refunds until upstream hang-up confirmation, atomic `Idempotency-Key` + SHA-256 request-hash state machine (`reserved`, `in_progress`, `replay`, `mutated`, `conflict`), and `commit_ledger_change`, which saves a change and its history entry in one transaction and refuses an `Idempotency-Key` that already changed the ledger. |
 | **Server-Side Tool Guard & Undo** | [`src/guard/`](src/guard/), [`src/ledger/`](src/ledger/) | Fail-closed fuzzy/ordinal/price spoken-name resolution, preview-bound approval gate (`expected_revision` -> `stale_preview`), all-or-nothing stale-checked undo, and MCP scope isolation (`read` vs `write`; `confirm` tools excluded from MCP). |
-| **Voice Session & Promise Watch** | [`src/voice/`](src/voice/) | Server-confirmed `hangUpAndSettle`, rollover clock & reconnect budget, and `createPromiseWatch` (detects assistant replies claiming state changed when no tool that can change it was called, and schedules a single delayed recovery reminder). |
+| **Voice Session & Promise Watch** | [`src/voice/`](src/voice/) | Server-confirmed `hangUpAndSettle`, rollover clock & reconnect budget, and `createPromiseWatch` (detects assistant replies claiming state changed when no tool that can change it was called or every change was refused, and schedules a single delayed recovery reminder). |
 | **Offline Fake-Realtime Eval Harness** | [`src/eval/`](src/eval/) | Zero-network deterministic scripted transcripts testing skipped tool-call recovery, ambiguous fail-closed handling, retry idempotency/conflicts, approval-bound stale previews, stale undo refusal, and per-session token/tool telemetry. |
 
 ---
@@ -66,6 +66,23 @@ Every add, update, remove, undo and publish saves the ledger and its history ent
 Once a change is saved, its key is recorded on the history entry and can never apply another change for that actor. That holds if the reply was lost, if the worker crashed before settling the key, or if the key's reservation has expired. The retry gets the original result when it was stored, and otherwise gets `in_progress` with "This change already ran; check list_changes before retrying." Use a new key for each new change.
 
 `createPromiseWatch` ignores calls to look-up tools when deciding whether a claim is backed up. It knows `get_ledger` and `list_changes`. If you add your own look-up tools, pass the full list as `readOnlyTools: [...READ_ONLY_TOOLS, "find_client"]`. Any tool not on the list counts as one that can change something.
+
+A change that was refused doesn't back up a claim either. If every change tried since the user last spoke was refused and the assistant says it's done, the reply is flagged. To get this:
+
+1. Pass every Realtime server event to `watch.event()`. The server echoes each tool result back as a `conversation.item.*` event, and the watch reads it from there.
+2. Send each tool's `ToolResult` back as JSON, such as `output: JSON.stringify(result)`. The OpenAI Agents SDK does this when your tool returns the result object.
+3. Use the reason given to `remind`. For `"no_call"`, ask the model to call the tool. For `"refused"`, ask it to tell the user the change didn't go through.
+
+```ts
+const watch = createPromiseWatch({
+  onBroken: (itemId) => markUntrue(itemId),
+  remind: (reason) => sendSystemMessage(reason === "refused" ? TELL_USER_IT_FAILED : CALL_THE_TOOL),
+});
+```
+
+If a result never arrives or isn't a JSON `ToolResult`, the call counts as a change, as it did before. If the assistant says "done" before the result is back, the reply is judged once the result arrives. It is then flagged without a reminder, because the model is about to hear the refusal itself. If it repeats the claim, it gets the reminder.
+
+A retry of a change that was already saved returns `alreadyApplied: true` along with `in_progress`, so you can tell it from a call that is still running.
 
 ### Upgrading an Existing Database
 
@@ -123,11 +140,12 @@ npm run verify:tla
 
 ## Offline Eval Scorecard
 
-`npm run eval` executes 6 scripted scenarios offline with zero network calls and writes a Markdown scorecard (also appended to `$GITHUB_STEP_SUMMARY` in CI):
+`npm run eval` executes 7 scripted scenarios offline with zero network calls and writes a Markdown scorecard (also appended to `$GITHUB_STEP_SUMMARY` in CI):
 
 | Scenario | Category | What it verifies |
 | --- | --- | --- |
 | `skipped-tool-recovery` | Broken-Promise Recovery | Detects assistant claiming mutation without a tool call or after only a look-up, ignores conditional questions, fires 1 recovery reminder after audio stops, and verifies ledger state updates. |
+| `refused-change-claim` | Broken-Promise Recovery | Detects assistant claiming a change that was refused, reminds once with the reason, and leaves honest replies and a later saved change alone. |
 | `ambiguous-input-fail-closed` | Ambiguous Fail-Closed | Refuses ambiguous spoken item (`code: "ambiguous"` + structured candidates, rev unchanged), then resolves ordinal clarification (`"second sensor"`). |
 | `retry-idempotency-and-conflict` | Idempotency & Conflict | Replays cached `ok: true` result on retried `remove_item` even after item is deleted; blocks key reuse with different payload (`idempotency_conflict`). |
 | `approval-gate-stale-preview` | Approval-Bound Preview | Binds `expected_revision` into approval card; fails closed with `stale_preview` after concurrent edit; succeeds on fresh preview. |

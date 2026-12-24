@@ -5,13 +5,18 @@ const CHANGING =
 const CHANGED =
   "added|updated|changed|set|made|removed|deleted|put|switched|adjusted|increased|decreased|reduced|raised|lowered|bumped|dropped|moved|renamed|fixed|included|swapped|replaced|applied|duplicated|split|copied|cloned|edited|amended|corrected|converted|doubled|halved";
 const FILLER = "(?:(?:just|now|also|then|quickly|go ahead and)\\s+)*";
+/** "I made no changes", "I changed nothing" and "I made a mistake" say nothing was changed. */
+const NOT_A_CHANGE = "(?!\\s+(?:no|nothing|none|sure|an?\\s+(?:mistake|error))\\b)";
 const OPENER = "^(?:(?:okay|ok|right|sure|so|great|alright)[,!]?\\s+)?";
 
-const SAYS_CHANGE = [
+const PROMISES_CHANGE = [
   new RegExp(`\\b(?:i'll|i will|i'm going to|i am going to|i'm gonna|let me)\\s+${FILLER}(?:${CHANGE})\\b`),
   new RegExp(`\\b(?:i'm|i am)\\s+${FILLER}(?:${CHANGING})\\b`),
-  new RegExp(`\\b(?:i've|i have)\\s+${FILLER}(?:${CHANGED})\\b`),
-  new RegExp(`${OPENER}i\\s+${FILLER}(?:${CHANGED})\\b`),
+];
+
+const CLAIMS_CHANGE = [
+  new RegExp(`\\b(?:i've|i have)\\s+${FILLER}(?:${CHANGED})\\b${NOT_A_CHANGE}`),
+  new RegExp(`${OPENER}i\\s+${FILLER}(?:${CHANGED})\\b${NOT_A_CHANGE}`),
   new RegExp(`${OPENER}(?:all\\s+|that's\\s+|it's\\s+)?done\\b`),
   new RegExp(
     `${OPENER}(?:added|updated|changed|removed|deleted|switched|adjusted|increased|decreased|reduced|raised|lowered|moved|renamed|replaced|duplicated|copied)\\b`,
@@ -21,11 +26,11 @@ const SAYS_CHANGE = [
 /** Sentences that only offer or wait on the user do not count as claiming a mutation occurred. */
 const CONDITIONAL = /\b(?:if|once|when|after|as soon as|until|unless)\b/;
 
-/**
- * Returns true when a spoken assistant reply claims it will mutate, or has mutated,
- * state. Questions, conditional offers, and replies waiting on the user return false.
- */
-export function saysMutationOccurred(reply: string): boolean {
+/** Sentences that admit a change did not go through do not claim it did. */
+const ADMITS_FAILURE =
+  /\b(?:couldn't|could not|can't|cannot|wasn't|was not|weren't|were not|didn't|did not|unable|refused|rejected|failed)\b/;
+
+function someSentence(reply: string, matches: (sentence: string) => boolean): boolean {
   const text = reply.toLowerCase().replace(/[’‘]/g, "'");
   return text
     .split(/(?<=[.!?])\s+/)
@@ -35,8 +40,23 @@ export function saysMutationOccurred(reply: string): boolean {
         sentence !== "" &&
         !sentence.endsWith("?") &&
         !CONDITIONAL.test(sentence) &&
-        SAYS_CHANGE.some((pattern) => pattern.test(sentence)),
+        matches(sentence),
     );
+}
+
+const matchesAny = (patterns: readonly RegExp[], sentence: string) => patterns.some((pattern) => pattern.test(sentence));
+
+/**
+ * Returns true when a spoken assistant reply claims it will mutate, or has mutated,
+ * state. Questions, conditional offers, and replies waiting on the user return false.
+ */
+export function saysMutationOccurred(reply: string): boolean {
+  return someSentence(reply, (sentence) => matchesAny(PROMISES_CHANGE, sentence) || matchesAny(CLAIMS_CHANGE, sentence));
+}
+
+/** Like `saysMutationOccurred`, but only for a change said to be finished, not one still promised. */
+function saysMutationFinished(reply: string): boolean {
+  return someSentence(reply, (sentence) => matchesAny(CLAIMS_CHANGE, sentence) && !ADMITS_FAILURE.test(sentence));
 }
 
 export const REMINDER_DELAY_MS = 1_000;
@@ -50,6 +70,10 @@ export type RealtimeOutputItem = {
   role?: string;
   /** The tool's name on a `function_call` item. */
   name?: string;
+  /** Links a `function_call` item to its `function_call_output`. */
+  call_id?: string;
+  /** What the app sent back on a `function_call_output` item. */
+  output?: string;
   content?: Array<{ transcript?: string | null; text?: string }>;
 };
 
@@ -58,7 +82,12 @@ export type RealtimeServerEvent = {
   response?: { id?: string; status?: string; output?: RealtimeOutputItem[] };
   response_id?: string;
   item_id?: string;
+  /** Present on `conversation.item.*` events. */
+  item?: RealtimeOutputItem;
 };
+
+/** Why a reply was untrue: no change was tried, or every change tried was refused. */
+export type BrokenReason = "no_call" | "refused";
 
 export type RealtimeHistoryItem = {
   type: string;
@@ -79,12 +108,30 @@ function wordsOf(item: RealtimeHistoryItem): Words {
   return parts.some((part) => part.type === "input_audio" && part.transcript == null) ? "pending" : "blank";
 }
 
+type Outcome = "saved" | "refused" | "unknown";
+
+/** Reads a JSON `ToolResult`. Anything else is `unknown`, which is trusted like a saved change. */
+function outcomeOf(output: string): Outcome {
+  let result: { ok?: unknown; code?: unknown; alreadyApplied?: unknown } | null;
+  try {
+    result = JSON.parse(output);
+  } catch {
+    return "unknown";
+  }
+  if (result?.ok === true || result?.alreadyApplied === true || result?.code === "already_applied") return "saved";
+  // A bare in_progress means an earlier call with the same key is still running, so it may yet save.
+  return result?.ok === false && typeof result.code === "string" && result.code !== "in_progress" ? "refused" : "unknown";
+}
+
+/** A call to a tool that can change something. */
+type ChangeCall = { at: number; callId?: string };
+
 type Watched = {
   itemId: string;
   responseId?: string;
   at: number;
-  toolAt: number;
-  broken: boolean;
+  finished: boolean;
+  broken: BrokenReason | null;
   played: boolean;
   silenced: boolean;
 };
@@ -96,10 +143,18 @@ type Watched = {
  * `readOnlyTools` do not count. Any other call does, including one with no name,
  * so list your own look-up tools here if you add some.
  *
+ * A call whose result says it was refused does not back up a claim that the change is
+ * done. Results are read from the `function_call_output` items the Realtime server
+ * echoes back, so pass every server event to `event()` and send each `ToolResult` as
+ * JSON. A reply given before the result is known waits for it. A result that never
+ * arrives or cannot be read is trusted.
+ *
  * Marks the reply via `onBroken(itemId)` and schedules a single recovery
  * reminder (`remind()`) shortly after playback finishes (`output_audio_buffer.stopped`).
  * Suppresses reminders if the user speaks/interrupts, if a tool runs, or if the
- * reply is already answering a reminder (preventing reminder loops).
+ * reply is already answering a reminder (preventing reminder loops). `remind` is told
+ * why: after `"no_call"` ask the model to call the tool, after `"refused"` ask it to
+ * tell the user the change did not go through.
  */
 export function createPromiseWatch({
   onBroken,
@@ -108,13 +163,14 @@ export function createPromiseWatch({
   readOnlyTools = READ_ONLY_TOOLS,
 }: {
   onBroken: (itemId: string) => void;
-  remind: () => void;
+  remind: (reason: BrokenReason) => void;
   delayMs?: number;
   readOnlyTools?: readonly string[];
 }) {
   let clock = 0;
   const turns = new Map<string, { at: number; words: Words }>();
-  let toolAt = 0;
+  const calls: ChangeCall[] = [];
+  const outcomes = new Map<string, Outcome>();
   let remindedAt = 0;
   let lastPlayed: string | undefined;
   let talkHeld = false;
@@ -137,17 +193,35 @@ export function createPromiseWatch({
     else if (reply) reply.silenced = true;
   };
 
+  /** Why the reply is untrue, `backed` if it is not, or `waiting` if that is not known yet. */
+  const judge = ({ at, finished }: Watched, said: number): BrokenReason | "backed" | "waiting" => {
+    const tried = calls.filter((call) => call.at > said && call.at < at);
+    if (tried.length === 0) return "no_call";
+
+    const outcome = (call: ChangeCall) => (call.callId === undefined ? "unknown" : outcomes.get(call.callId));
+    // Words still being transcribed may turn out to be a newer request than these calls.
+    const settled = (since: ChangeCall[]) => !wordsPending(Math.max(...since.map((call) => call.at)), at);
+    const trusted = tried.filter((call) => outcome(call) === "saved" || outcome(call) === "unknown");
+    if (trusted.length > 0) return settled(trusted) ? "backed" : "waiting";
+    if (tried.some((call) => outcome(call) === undefined)) return "waiting";
+    if (finished) return "refused";
+    return settled(tried) ? "backed" : "waiting";
+  };
+
   const settle = () => {
     if (!reply) return;
     const said = lastSaidBefore(reply.at);
     if (!reply.broken) {
-      if (reply.toolAt > said) {
-        if (!wordsPending(reply.toolAt, reply.at)) reply = null;
+      const verdict = judge(reply, said);
+      if (verdict === "waiting") return;
+      if (verdict === "backed") {
+        reply = null;
         return;
       }
-      reply.broken = true;
+      reply.broken = verdict;
       onBroken(reply.itemId);
     }
+    const reason = reply.broken;
     if (remindedAt > said) {
       if (wordsPending(remindedAt, reply.at)) return;
       reply.silenced = true;
@@ -164,16 +238,27 @@ export function createPromiseWatch({
       reply = null;
       clock += 1;
       remindedAt = clock;
-      remind();
+      remind(reason);
     }, delayMs);
+  };
+
+  const resultArrived = (callId: string, output: string) => {
+    const known = outcomes.has(callId);
+    outcomes.set(callId, outcomeOf(output));
+    // The reply was spoken before the model knew this result. It hears the result next, so
+    // its next reply is the one to remind about.
+    if (!known && reply && !reply.broken && calls.some((call) => call.callId === callId)) reply.silenced = true;
+    settle();
   };
 
   const replyDone = (response: NonNullable<RealtimeServerEvent["response"]>) => {
     clock += 1;
     const output = response.output ?? [];
-    const calls = output.filter((item) => item.type === "function_call");
-    if (calls.length > 0) {
-      if (calls.some((call) => !call.name || !readOnlyTools.includes(call.name))) toolAt = clock;
+    const called = output.filter((item) => item.type === "function_call");
+    if (called.length > 0) {
+      for (const { name, call_id: callId } of called) {
+        if (!name || !readOnlyTools.includes(name)) calls.push({ at: clock, callId });
+      }
       // Even a look-up means the turn is still going, so nothing said so far is judged yet.
       silence();
       return;
@@ -188,8 +273,8 @@ export function createPromiseWatch({
       itemId: said.id,
       responseId: response.id,
       at: clock,
-      toolAt,
-      broken: false,
+      finished: saysMutationFinished(replyText(said)),
+      broken: null,
       played: response.id !== undefined && response.id === lastPlayed,
       silenced: talkHeld,
     };
@@ -205,6 +290,14 @@ export function createPromiseWatch({
           break;
         case "response.done":
           if (event.response) replyDone(event.response);
+          break;
+        // Current sessions send `added` and `done`. Older ones send `created`.
+        case "conversation.item.added":
+        case "conversation.item.done":
+        case "conversation.item.created":
+          if (event.item?.type === "function_call_output" && event.item.call_id && event.item.output !== undefined) {
+            resultArrived(event.item.call_id, event.item.output);
+          }
           break;
         case "output_audio_buffer.stopped":
           lastPlayed = event.response_id;
